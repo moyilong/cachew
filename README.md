@@ -10,6 +10,17 @@ backend and exactly one `metadata <name> { ... }` block. Global settings such as
 The examples below are configuration fragments. See the [full configuration example](#full-configuration-example)
 for a complete file, or run `cachewd --schema` to inspect the schema for your version.
 
+To serve a custom HTML home page at `/`, set the optional top-level `index-file`:
+
+```hcl
+index-file = "/etc/cachew/index.html"
+```
+
+You can also set `CACHEW_INDEX_FILE`. Relative paths resolve from the server's working
+directory. The file is read at startup; an unreadable file prevents startup, and changes
+require a restart. Only `GET /` and `HEAD /` serve the page, subject to the configured OPA
+policy. Other files in the directory are not served. Without this setting, `/` returns 404.
+
 ## Strategies
 
 ### Git
