@@ -23,6 +23,7 @@ const DefaultPolicy = `package cachew.authz
 
 default allow := false
 allow if startswith(input.remote_addr, "127.0.0.1:")
+allow if count(input.path) == 0
 allow if not input.path[0] in {"api", "admin"}
 `
 

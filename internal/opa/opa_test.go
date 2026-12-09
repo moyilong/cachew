@@ -34,6 +34,8 @@ func TestMiddlewareDefaultPolicy(t *testing.T) {
 		{"RemotePostStrategy", http.MethodPost, "/git/github.com/org/repo", "10.0.0.1:9999", http.StatusOK},
 		{"RemoteLiveness", http.MethodGet, "/_liveness", "10.0.0.1:9999", http.StatusOK},
 		{"RemoteReadiness", http.MethodGet, "/_readiness", "10.0.0.1:9999", http.StatusOK},
+		{"RemoteGetIndex", http.MethodGet, "/", "10.0.0.1:9999", http.StatusOK},
+		{"RemoteHeadIndex", http.MethodHead, "/", "10.0.0.1:9999", http.StatusOK},
 		{"RemoteGetAdmin", http.MethodGet, "/admin/pprof/", "10.0.0.1:9999", http.StatusForbidden},
 		{"RemotePostAPI", http.MethodPost, "/api/v1/object/ns/key", "10.0.0.1:9999", http.StatusForbidden},
 		{"RemoteDeleteAPI", http.MethodDelete, "/api/v1/object/ns/key", "10.0.0.1:9999", http.StatusForbidden},

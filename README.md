@@ -10,16 +10,48 @@ backend and exactly one `metadata <name> { ... }` block. Global settings such as
 The examples below are configuration fragments. See the [full configuration example](#full-configuration-example)
 for a complete file, or run `cachewd --schema` to inspect the schema for your version.
 
-To serve a custom HTML home page at `/`, set the optional top-level `index-file`:
+## Custom Home Page
+
+To serve a custom HTML home page at `/`, add the optional top-level `index-file`
+and allow the root path in your OPA policy:
 
 ```hcl
 index-file = "/etc/cachew/index.html"
+
+opa {
+  policy = <<EOF
+  package cachew.authz
+
+  default allow := false
+  allow if startswith(input.remote_addr, "127.0.0.1:")
+  allow if count(input.path) == 0
+  allow if not input.path[0] in {"api", "admin"}
+  EOF
+}
 ```
+
+This is a configuration fragment; keep your existing cache, metadata, and strategy
+blocks. If you already have an `opa` block, add the following rule to its existing
+`policy` rather than adding another block or replacing your access rules:
+
+```rego
+allow if count(input.path) == 0
+```
+
+If you use `opa.policy-file`, add the rule to that Rego file instead.
 
 You can also set `CACHEW_INDEX_FILE`. Relative paths resolve from the server's working
 directory. The file is read at startup; an unreadable file prevents startup, and changes
 require a restart. Only `GET /` and `HEAD /` serve the page, subject to the configured OPA
 policy. Other files in the directory are not served. Without this setting, `/` returns 404.
+
+After saving the configuration, restart `cachewd` and open its root URL, for example
+`http://127.0.0.1:8080/`.
+
+If the page returns `403 Forbidden`, check that the root-path rule above is included
+in the active OPA policy. The root path is represented as an empty array, so rules
+that read `input.path[0]` do not grant access to `/`. The built-in default policy
+allows the root path, but a custom policy replaces that default.
 
 ## Strategies
 
@@ -489,6 +521,7 @@ opa {
     package cachew.authz
     default allow := false
     allow if startswith(input.remote_addr, "127.0.0.1:")
+    allow if count(input.path) == 0
     allow if not input.path[0] in {"api", "admin"}
   EOF
 }
