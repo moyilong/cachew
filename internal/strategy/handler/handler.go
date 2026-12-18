@@ -77,6 +77,7 @@ type Handler struct {
 	varyFunc      func(*http.Request) map[string]string
 	verifyFunc    func(*http.Request) Verifier
 	revalidation  *revalidation
+	policy        *CachePolicy
 	parallel      *parallelFetch
 	spools        *spool.Group
 }
@@ -215,7 +216,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	logger.DebugContext(ctx, "Processing request", "cache_key", parts.Path)
 
-	served, err := h.serveCached(w, r, key)
+	served, err := h.serveCached(w, r, key, false)
 	if err != nil {
 		logger.ErrorContext(ctx, "Failed to serve from cache", "cache_key", parts.Path, "error", err)
 	}
@@ -225,7 +226,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodHead {
 		labelCacheResult(ctx, CacheMiss)
-		h.forwardHead(w, r)
+		h.forwardHead(w, r, key)
 		return
 	}
 	if !coalescable(r) {
@@ -302,33 +303,33 @@ func coalescable(r *http.Request) bool { //nolint:privatedoc // explains why
 	return true
 }
 
-func (h *Handler) serveCached(w http.ResponseWriter, r *http.Request, key cache.Key) (bool, error) {
+func (h *Handler) serveCached(w http.ResponseWriter, r *http.Request, key cache.Key, stale bool) (bool, error) {
 	ctx := r.Context()
 	opts := httputil.ConditionalOptions(r)
 	if r.Method == http.MethodHead {
 		headers, err := h.cache.Stat(ctx, key, opts...)
-		if cacheEntryExists(err) && !h.fresh(r, key, headers) {
+		if cacheEntryExists(err) && !h.usable(r, key, headers, stale) {
 			return false, nil
 		}
-		if httputil.ServeCacheStat(w, clientHeaders(headers), err) {
+		if httputil.ServeCacheStat(w, clientHeaders(headers, stale), err) {
 			h.labelCacheHit(ctx)
 			return true, nil
 		}
-		return h.cacheMiss(w, r, err), nil
+		return !stale && h.cacheMiss(w, r, err), nil
 	}
 	cr, headers, err := h.cache.Open(ctx, key, opts...)
-	if cacheEntryExists(err) && !h.fresh(r, key, headers) {
+	if cacheEntryExists(err) && !h.usable(r, key, headers, stale) {
 		if cr != nil {
 			return false, errors.Wrap(cr.Close(), "close stale entry")
 		}
 		return false, nil
 	}
-	if handled, _, serveErr := httputil.ServeCacheHit(w, clientHeaders(headers), cr, err); handled {
+	if handled, _, serveErr := httputil.ServeCacheHit(w, clientHeaders(headers, stale), cr, err); handled {
 		h.labelCacheHit(ctx)
 		logging.FromContext(ctx).DebugContext(ctx, "Cache hit")
 		return true, errors.WithStack(serveErr)
 	}
-	return h.cacheMiss(w, r, err), nil
+	return !stale && h.cacheMiss(w, r, err), nil
 }
 
 func (h *Handler) cacheMiss(w http.ResponseWriter, r *http.Request, err error) bool {
@@ -345,12 +346,19 @@ func cacheEntryExists(err error) bool {
 		errors.Is(err, cache.ErrRangeNotSatisfiable)
 }
 
-func clientHeaders(headers http.Header) http.Header {
-	if headers.Get(checkedAtHeader) == "" {
+func clientHeaders(headers http.Header, stale bool) http.Header {
+	if headers == nil {
+		return nil
+	}
+	if !stale && headers.Get(checkedAtHeader) == "" && headers.Get(storedAtHeader) == "" {
 		return headers
 	}
 	headers = headers.Clone()
 	headers.Del(checkedAtHeader)
+	headers.Del(storedAtHeader)
+	if stale {
+		headers.Set("Cache-Control", "no-store")
+	}
 	return headers
 }
 
@@ -394,7 +402,7 @@ func (h *Handler) revalidate(r *http.Request, key cache.Key, headers http.Header
 	}
 	_ = resp.Body.Close() //nolint:errcheck // HEAD has no body to lose
 	switch {
-	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= http.StatusInternalServerError:
+	case httputil.RetryableStatus(resp.StatusCode):
 		logger.WarnContext(ctx, "Serving stale entry, upstream unavailable", "status", resp.StatusCode)
 		return true
 	case resp.StatusCode != http.StatusOK:
@@ -441,7 +449,7 @@ func (h *Handler) upstreamRequest(r *http.Request) (*http.Request, error) {
 	return req, nil
 }
 
-func (h *Handler) forwardHead(w http.ResponseWriter, r *http.Request) {
+func (h *Handler) forwardHead(w http.ResponseWriter, r *http.Request, key cache.Key) {
 	req, err := h.upstreamRequest(r)
 	if err != nil {
 		h.errorHandler(err, w, r)
@@ -450,16 +458,22 @@ func (h *Handler) forwardHead(w http.ResponseWriter, r *http.Request) {
 	req.Method = http.MethodHead
 	resp, err := h.client.Do(req)
 	if err != nil {
+		if h.serveStale(w, r, key) {
+			return
+		}
 		h.errorHandler(httputil.Errorf(http.StatusBadGateway, "failed to fetch: %w", err), w, r)
 		return
 	}
 	_ = resp.Body.Close() //nolint:errcheck // HEAD has no body to lose
+	if httputil.RetryableStatus(resp.StatusCode) && h.serveStale(w, r, key) {
+		return
+	}
 	maps.Copy(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 }
 
 func (h *Handler) fetchAndCache(w http.ResponseWriter, r *http.Request, key cache.Key) error {
-	resp, ok := h.fetch(w, r)
+	resp, ok := h.fetch(w, r, key)
 	if !ok {
 		return nil
 	}
@@ -476,7 +490,7 @@ func (h *Handler) fetchAndCache(w http.ResponseWriter, r *http.Request, key cach
 //
 // It runs detached from r so the fetch and cache write finish even if every client leaves.
 func (h *Handler) fill(ctx context.Context, w *spool.Writer, r *http.Request, key cache.Key) error {
-	resp, ok := h.fetch(w, r)
+	resp, ok := h.fetch(w, r, key)
 	if !ok {
 		return nil
 	}
@@ -493,7 +507,7 @@ func (h *Handler) fill(ctx context.Context, w *spool.Writer, r *http.Request, ke
 		defer func() { metrics.RecordCacheFill(ctx, result) }()
 	}
 	var fw *fillWriter
-	cw, err := h.cache.Create(ctx, key, h.cacheHeaders(resp), h.ttlFunc(r))
+	cw, err := h.cache.Create(ctx, key, h.cacheHeaders(resp), h.cacheTTL(r))
 	if err != nil {
 		result = fillCreateError
 		logging.FromContext(ctx).WarnContext(ctx, "Failed to create cache entry", "error", err)
@@ -519,6 +533,9 @@ func (h *Handler) fill(ctx context.Context, w *spool.Writer, r *http.Request, ke
 
 func (h *Handler) cacheHeaders(resp *http.Response) http.Header {
 	headers := maps.Clone(resp.Header)
+	if h.policy != nil {
+		headers.Set(storedAtHeader, strconv.FormatInt(time.Now().UnixNano(), 10))
+	}
 	if h.revalidation != nil {
 		headers.Set(checkedAtHeader, strconv.FormatInt(time.Now().Unix(), 10))
 	}
@@ -605,7 +622,7 @@ func (f *fillWriter) result(ctx context.Context, otherwise string) string { //no
 }
 
 // fetch sends the transformed request upstream, writing an error response to w and returning false on failure.
-func (h *Handler) fetch(w http.ResponseWriter, r *http.Request) (*http.Response, bool) {
+func (h *Handler) fetch(w http.ResponseWriter, r *http.Request, key cache.Key) (*http.Response, bool) {
 	logging.FromContext(r.Context()).DebugContext(r.Context(), "Cache miss, fetching from upstream")
 
 	upstreamReq, err := h.upstreamRequest(r)
@@ -619,7 +636,14 @@ func (h *Handler) fetch(w http.ResponseWriter, r *http.Request) (*http.Response,
 
 	resp, err := h.client.Do(upstreamReq)
 	if err != nil {
+		if h.serveStale(w, r, key) {
+			return nil, false
+		}
 		h.errorHandler(httputil.Errorf(http.StatusBadGateway, "failed to fetch: %w", err), w, r)
+		return nil, false
+	}
+	if httputil.RetryableStatus(resp.StatusCode) && h.serveStale(w, r, key) {
+		_ = resp.Body.Close()
 		return nil, false
 	}
 	if resp.StatusCode != http.StatusPartialContent || h.parallel == nil {
@@ -656,7 +680,7 @@ func (h *Handler) streamAndCache(w http.ResponseWriter, r *http.Request, key cac
 		defer func() { metrics.RecordCacheFill(r.Context(), result) }()
 	}
 
-	cw, err := h.cache.Create(r.Context(), key, h.cacheHeaders(resp), h.ttlFunc(r))
+	cw, err := h.cache.Create(r.Context(), key, h.cacheHeaders(resp), h.cacheTTL(r))
 	if err != nil {
 		result = fillCreateError
 		_, copyErr := io.Copy(w, resp.Body)

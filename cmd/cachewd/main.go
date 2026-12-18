@@ -41,17 +41,20 @@ import (
 	"github.com/block/cachew/internal/strategy"
 	"github.com/block/cachew/internal/strategy/git"
 	"github.com/block/cachew/internal/strategy/gomod"
+	"github.com/block/cachew/internal/strategy/handler"
 	"github.com/block/cachew/internal/tracing"
 )
 
 type GlobalConfig struct {
-	State                  string        `hcl:"state" default:"./state" help:"Base directory for all state (git mirrors, cache, etc.)."`
-	Bind                   string        `hcl:"bind" default:"127.0.0.1:8080" help:"Bind address for the server."`
-	URL                    string        `hcl:"url" default:"http://127.0.0.1:8080/" help:"Base URL for cachewd."`
-	IndexFile              string        `hcl:"index-file,optional" help:"HTML file served at /; read at startup, relative to the working directory."`
-	UpstreamBackoff        time.Duration `hcl:"upstream-backoff,optional" default:"1m" help:"Cooldown after an upstream 429 with missing or invalid Retry-After; must be positive."`
-	UpstreamBackoffMax     time.Duration `hcl:"upstream-backoff-max,optional" default:"15m" help:"Longest cooldown after an upstream 429, whatever its Retry-After; raised to upstream-backoff when lower."`
-	ShutdownReadinessDelay time.Duration `hcl:"shutdown-readiness-delay,optional" default:"5s" help:"Delay between flipping readiness to 503 on SIGTERM and starting graceful shutdown."`
+	CachePolicy            *handler.CachePolicy `hcl:"cache-policy,block" help:"Default freshness and stale fallback policy for host and proxy strategies."`
+	State                  string               `hcl:"state" default:"./state" help:"Base directory for all state (git mirrors, cache, etc.)."`
+	Bind                   string               `hcl:"bind" default:"127.0.0.1:8080" help:"Bind address for the server."`
+	URL                    string               `hcl:"url" default:"http://127.0.0.1:8080/" help:"Base URL for cachewd."`
+	IndexFile              string               `hcl:"index-file,optional" help:"HTML file served at /; read at startup, relative to the working directory."`
+	UpstreamHeaderTimeout  time.Duration        `hcl:"upstream-header-timeout,optional" default:"10s" help:"Maximum wait for upstream response headers; zero disables the limit."`
+	UpstreamBackoff        time.Duration        `hcl:"upstream-backoff,optional" default:"1m" help:"Cooldown after an upstream 418/429 with missing or invalid Retry-After; must be positive."`
+	UpstreamBackoffMax     time.Duration        `hcl:"upstream-backoff-max,optional" default:"15m" help:"Longest cooldown after an upstream 418/429, whatever its Retry-After; raised to upstream-backoff when lower."`
+	ShutdownReadinessDelay time.Duration        `hcl:"shutdown-readiness-delay,optional" default:"5s" help:"Delay between flipping readiness to 503 on SIGTERM and starting graceful shutdown."`
 	// ShutdownTimeout must be less than terminationGracePeriodSeconds minus ShutdownReadinessDelay.
 	//
 	// Otherwise the kubelet sends SIGKILL before Shutdown returns.
@@ -108,7 +111,7 @@ func main() {
 	// Flipped on SIGTERM so /_readiness fails before the listener closes.
 	var shuttingDown atomic.Bool
 
-	configureProcess(logger, cli.MutexProfileFraction, globalConfig.UpstreamBackoff, globalConfig.UpstreamBackoffMax)
+	configureProcess(logger, cli.MutexProfileFraction, globalConfig.UpstreamBackoff, globalConfig.UpstreamBackoffMax, globalConfig.UpstreamHeaderTimeout)
 
 	// tracing.New is a no-op when OTEL_EXPORTER_OTLP_ENDPOINT is unset, so it is safe without a collector.
 	stopTracing, err := tracing.New(ctx, tracing.Config{Enabled: true})
@@ -134,7 +137,7 @@ func main() {
 		logger.WarnContext(ctx, "Failed to release spooled response", "error", err)
 	})
 
-	cr, mr, sr := newRegistries(schedulerProvider, gitManagerProvider, tokenManagerProvider, s3ClientProvider, spoolProvider)
+	cr, mr, sr := newRegistries(schedulerProvider, gitManagerProvider, tokenManagerProvider, s3ClientProvider, spoolProvider, globalConfig.CachePolicy)
 
 	// Commands
 	switch { //nolint:gocritic
@@ -259,6 +262,7 @@ func newRegistries(
 	tokenManagerProvider githubapp.TokenManagerProvider,
 	s3ClientProvider s3client.ClientProvider,
 	spoolProvider spool.Provider,
+	cachePolicy *handler.CachePolicy,
 ) (
 	*cache.Registry,
 	*metadatadb.Registry,
@@ -274,7 +278,8 @@ func newRegistries(
 	metadatas3.Register(mr, s3ClientProvider)
 
 	sr := strategy.NewRegistry()
-	strategy.RegisterAndroidSDK(sr)
+	sr.DefaultCachePolicy = cachePolicy
+	strategy.RegisterAndroidSDK(sr, spoolProvider)
 	strategy.RegisterAPIV1(sr)
 	strategy.RegisterArtifactory(sr, spoolProvider)
 	strategy.RegisterGitHubReleases(sr, tokenManagerProvider, spoolProvider)
@@ -459,7 +464,7 @@ func newServer(
 	}, nil
 }
 
-func configureProcess(logger *slog.Logger, mutexProfileFraction int, upstreamBackoff, upstreamBackoffMax time.Duration) {
+func configureProcess(logger *slog.Logger, mutexProfileFraction int, upstreamBackoff, upstreamBackoffMax, upstreamHeaderTimeout time.Duration) {
 	// Enable mutex sampling for /admin/pprof/mutex.
 	//
 	// The pprof endpoints are mounted on the main listener via net/http/pprof; OPA gates external access.
@@ -468,7 +473,9 @@ func configureProcess(logger *slog.Logger, mutexProfileFraction int, upstreamBac
 	// All strategies using http.DefaultTransport share per-host and per-credential 429 cooldowns.
 	//
 	// Origin metrics sit below the cooldowns so requests rejected during a cooldown are not counted.
-	http.DefaultTransport = httputil.NewBackoffTransport(metrics.NewOriginTransport(http.DefaultTransport), upstreamBackoff, upstreamBackoffMax, logger) //nolint:reassign
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = upstreamHeaderTimeout
+	http.DefaultTransport = httputil.NewBackoffTransport(metrics.NewOriginTransport(transport), upstreamBackoff, upstreamBackoffMax, logger) //nolint:reassign
 }
 
 // loadGlobalConfig unmarshals the global config from HCL in two passes.
@@ -510,6 +517,21 @@ func loadGlobalConfig(ast *hcl.AST) (GlobalConfig, map[string]string, error) {
 	})
 	if err := hcl.UnmarshalAST(ast, &cfg, hcl.HydratedImplicitBlocks(true), expanding); err != nil {
 		return cfg, nil, errors.Errorf("load global config: %w", err)
+	}
+	policyPresent := false
+	for _, entry := range ast.Entries {
+		if block, ok := entry.(*hcl.Block); ok && block.Name == "cache-policy" {
+			policyPresent = true
+		}
+	}
+	if !policyPresent {
+		cfg.CachePolicy = nil
+	}
+	if err := cfg.CachePolicy.Validate(); err != nil {
+		return cfg, nil, errors.Wrap(err, "invalid global cache policy")
+	}
+	if cfg.UpstreamHeaderTimeout < 0 {
+		return cfg, nil, errors.New("upstream-header-timeout must not be negative")
 	}
 	if cfg.UpstreamBackoff <= 0 {
 		return cfg, nil, errors.New("upstream-backoff must be positive")

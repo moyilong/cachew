@@ -341,13 +341,52 @@ spool {
 
 ## Upstream Rate Limits
 
-After an upstream returns 429, cachewd pauses HTTP requests to that outbound hostname across strategies, schemes, and ports until a cooldown ends. Requests made with a GitHub App installation token, an App JWT, or the static GitHub token cool down separately, because GitHub limits each of those credentials on its own: one installation's 429 does not pause another installation, token minting, or anonymous requests. All other requests share their hostname's cooldown. A redirect to another host drops the credential, so that hop also shares the hostname's cooldown. Each redirect destination is checked independently. Cache hits and other hostnames remain available. Requests that one strategy forwards to another cachew route, such as Hermit's GitHub releases, are exempt; the target route applies the cooldown to the real upstream. OCI blob, manifest, authentication, and pass-through requests use the same shared cooldowns.
+The `host` and `proxy` strategies can opt into bounded stale responses:
 
-Configured fallbacks are tried on the first 429 and on subsequent cache misses while the primary is cooling. A mirror on another hostname remains available until it returns its own 429; its 404 or 5xx does not start a cooldown. Requests to cooling hosts get a local 429 with `Retry-After` and `Cache-Control: no-store`. Cooldowns do not schedule retries.
+```hcl
+strategy host "https://example.com" {
+  cache-policy {
+    fresh-for      = "10m"
+    stale-if-error = "1h"
+  }
+}
+```
+
+The same `cache-policy` block is accepted at the top level as a default for all `host` and `proxy` strategies:
+
+```hcl
+cache-policy {
+  fresh-for      = "10m"
+  stale-if-error = "1h"
+}
+
+strategy host "https://example.com" {}
+strategy proxy {}
+```
+
+A strategy's own `cache-policy` replaces the whole global policy; omitted fields in that block use the built-in defaults,
+not the global values. For example, set `stale-if-error = "0s"` locally to disable stale fallback for that strategy.
+Other protocol strategies keep their own cache rules. If neither global nor local policy is configured, existing TTL
+behavior is unchanged.
+Within `fresh-for`, requests use the cache without contacting upstream. After that, a successful GET replaces the cached
+copy; network failures, 418, 429 and 5xx may use the old copy for at most `stale-if-error` beyond the fresh period.
+During an upstream cooldown, these requests use eligible cached content without contacting the origin. With no eligible
+copy, the upstream error (or a local 429 during cooldown) is returned. 401, 403 and 404 do not permit stale fallback.
+HEAD can use a retained copy but does not refresh the body. Error fallback never extends the copy's age, and stale
+responses carry `Cache-Control: no-store` so downstream caches cannot prolong their use.
+
+Set the backing cache's `max-ttl` to at least `fresh-for + stale-if-error` (70 minutes in this example); backend TTL caps
+and eviction can shorten availability. Entries written before enabling the policy are refetched because their age is
+unknown. The policy uses administrator-defined freshness and does not implement upstream HTTP cache-control validation.
+
+After an upstream returns 418 or 429, cachewd pauses HTTP requests to that outbound hostname across strategies, schemes, and ports until a cooldown ends. Requests made with a GitHub App installation token, an App JWT, or the static GitHub token cool down separately, because GitHub limits each of those credentials on its own: one installation's 429 does not pause another installation, token minting, or anonymous requests. All other requests share their hostname's cooldown. A redirect to another host drops the credential, so that hop also shares the hostname's cooldown. Each redirect destination is checked independently. Cache hits and other hostnames remain available. Requests that one strategy forwards to another cachew route, such as Hermit's GitHub releases, are exempt; the target route applies the cooldown to the real upstream. OCI blob, manifest, authentication, and pass-through requests use the same shared cooldowns.
+
+Configured fallbacks are tried on the first 418/429 or 5xx and on subsequent cache misses while the primary is cooling. A mirror on another hostname remains available until it returns its own failure; a 404 does not start a cooldown. Network failures and 5xx use a shorter fallback cooldown of at most 10 seconds; 5xx may also supply Retry-After. Canceled requests do not start a network-failure cooldown. Requests to cooling hosts get a local 429 with `Retry-After` and `Cache-Control: no-store`. Cooldowns do not schedule retries.
 
 The cooldown uses the upstream's `Retry-After` (seconds or HTTP date) when it is valid, and `upstream-backoff` otherwise, and never lasts longer than `upstream-backoff-max`. Each cooldown that starts or is extended is logged and counted in `cachew.upstream.cooldowns`; local 429s are counted in `cachew.upstream.cooldown_rejections`. Cooldowns are held in memory per process and apply to clients that use the shared HTTP transport, not subprocess traffic. Other replicas and requests already in flight are unaffected.
 
 ```hcl
+upstream-header-timeout = "10s" # Response headers only; does not limit body downloads
 upstream-backoff = "1m"       # Must be positive
 upstream-backoff-max = "15m"  # Raised to upstream-backoff when lower
 ```

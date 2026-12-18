@@ -23,6 +23,9 @@ import (
 // RegisterHost registers the host strategy, which caches GET requests proxied to a single upstream host.
 func RegisterHost(r *Registry, spools spool.Provider) {
 	Register(r, "host", "A generic host-based proxying strategy.", func(ctx context.Context, config HostConfig, c cache.Cache, mux Mux) (*Host, error) {
+		if config.CachePolicy == nil {
+			config.CachePolicy = r.DefaultCachePolicy
+		}
 		registry, err := spools()
 		if err != nil {
 			return nil, errors.Wrap(err, "create spool registry")
@@ -35,11 +38,12 @@ func RegisterHost(r *Registry, spools spool.Provider) {
 //
 // A target of "https://github.com/" mounts the strategy under "/github.com"; Hosts adds direct hostname routes.
 type HostConfig struct {
-	Target    string               `hcl:"target,label" help:"The target URL to proxy requests to."`
-	Aliases   []string             `hcl:"aliases,optional" help:"Additional hostnames to serve as aliases for the target."`
-	Hosts     []string             `hcl:"hosts,optional" help:"Hostnames to serve this target on directly, without a path prefix."`
-	Headers   map[string]string    `hcl:"headers,optional" help:"Headers to add to upstream requests."`
-	Fallbacks []HostFallbackConfig `hcl:"fallback,block" help:"Ordered, trusted fallback upstreams."`
+	CachePolicy *handler.CachePolicy `hcl:"cache-policy,block"`
+	Target      string               `hcl:"target,label" help:"The target URL to proxy requests to."`
+	Aliases     []string             `hcl:"aliases,optional" help:"Additional hostnames to serve as aliases for the target."`
+	Hosts       []string             `hcl:"hosts,optional" help:"Hostnames to serve this target on directly, without a path prefix."`
+	Headers     map[string]string    `hcl:"headers,optional" help:"Headers to add to upstream requests."`
+	Fallbacks   []HostFallbackConfig `hcl:"fallback,block" help:"Ordered, trusted fallback upstreams."`
 }
 
 // HostFallbackConfig maps a primary path prefix to a trusted mirror URL.
@@ -62,6 +66,9 @@ var _ Strategy = (*Host)(nil)
 
 // NewHost creates a Host strategy and registers its route under the target's host and path on mux.
 func NewHost(_ context.Context, config HostConfig, cache cache.Cache, mux Mux, spools *spool.Registry) (*Host, error) {
+	if err := config.CachePolicy.Validate(); err != nil {
+		return nil, errors.Wrap(err, "invalid cache policy")
+	}
 	u, err := url.Parse(config.Target)
 	if err != nil {
 		return nil, errors.Errorf("invalid target URL: %w", err)
@@ -105,7 +112,7 @@ func NewHost(_ context.Context, config HostConfig, cache cache.Cache, mux Mux, s
 		transport := &hostFallbackTransport{client: &http.Client{Transport: http.DefaultTransport}}
 		for _, config := range config.Fallbacks {
 			target, err := url.Parse(config.Target)
-			if err != nil || target.Host == "" || (target.Scheme != "http" && target.Scheme != "https") ||
+			if err != nil || target.Host == "" || (target.Scheme != schemeHTTP && target.Scheme != schemeHTTPS) ||
 				target.User != nil || target.RawQuery != "" || target.Fragment != "" {
 				return nil, errors.Errorf("invalid fallback URL %q: expected an HTTP(S) base URL without credentials, query or fragment", config.Target)
 			}
@@ -118,7 +125,7 @@ func NewHost(_ context.Context, config HostConfig, cache cache.Cache, mux Mux, s
 		h.client.Transport = transport
 	}
 
-	hdlr := handler.New(h.client, cache, spools).Metrics("host", u.Hostname()).
+	hdlr := handler.New(h.client, cache, spools).CachePolicy(config.CachePolicy).Metrics("host", u.Hostname()).
 		CacheKey(func(r *http.Request) string {
 			return h.buildTargetURL(r).String()
 		}).
@@ -214,8 +221,7 @@ func (t *hostFallbackTransport) RoundTrip(r *http.Request) (*http.Response, erro
 	}
 	resp, err := do(r)
 	for _, fallback := range t.fallbacks {
-		if r.Context().Err() != nil || (err == nil && resp.StatusCode != http.StatusTooManyRequests &&
-			(resp.StatusCode < 500 || resp.StatusCode > 599)) {
+		if r.Context().Err() != nil || (err == nil && !httputil.RetryableStatus(resp.StatusCode)) {
 			break
 		}
 		path := r.URL.Path

@@ -3,6 +3,7 @@ package httputil_test
 import (
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/alecthomas/assert/v2"
+	"github.com/alecthomas/errors"
 
 	"github.com/block/cachew/internal/httputil"
 )
@@ -18,6 +20,55 @@ import (
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestBackoffFailuresExpire(t *testing.T) {
+	for _, status := range []int{0, http.StatusTeapot, http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusNotFound} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				base := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					calls++
+					if status == 0 {
+						return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection failed")}
+					}
+					return &http.Response{StatusCode: status, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+				})
+				transport := httputil.NewBackoffTransport(base, time.Minute, time.Hour, slog.New(slog.DiscardHandler))
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://upstream.example/file", nil)
+				assert.NoError(t, err)
+				first, err := transport.RoundTrip(req)
+				if status == 0 {
+					assert.Error(t, err)
+				} else {
+					assert.NoError(t, err)
+					first.Body.Close()
+				}
+				second, err := transport.RoundTrip(req)
+				assert.NoError(t, err)
+				second.Body.Close()
+				if status == http.StatusNotFound {
+					assert.Equal(t, 2, calls)
+					return
+				}
+				assert.Equal(t, http.StatusTooManyRequests, second.StatusCode)
+				assert.Equal(t, 1, calls)
+				delay := time.Minute
+				if status == 0 || status == http.StatusServiceUnavailable {
+					delay = 10 * time.Second
+				}
+				time.Sleep(delay)
+				third, err := transport.RoundTrip(req)
+				if status == 0 {
+					assert.Error(t, err)
+				} else {
+					assert.NoError(t, err)
+					third.Body.Close()
+				}
+				assert.Equal(t, 2, calls)
+			})
+		})
+	}
+}
 
 func TestBackoffTransport(t *testing.T) {
 	for _, tt := range []struct {

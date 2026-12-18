@@ -11,6 +11,7 @@ import (
 
 	"github.com/block/cachew/internal/cache"
 	"github.com/block/cachew/internal/metadatadb"
+	"github.com/block/cachew/internal/strategy/handler"
 )
 
 // ErrNotFound is returned when a strategy is not found.
@@ -25,6 +26,8 @@ type Mux interface {
 // Registry maps strategy names to their HCL schemas and factories.
 type Registry struct {
 	registry map[string]registryEntry
+	// DefaultCachePolicy lets host and proxy strategies inherit a shared freshness policy.
+	DefaultCachePolicy *handler.CachePolicy
 }
 
 // NewRegistry returns an empty strategy Registry.

@@ -5,6 +5,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -31,13 +32,13 @@ type BackoffTransport struct {
 	until      map[string]time.Time
 }
 
-// NewBackoffTransport cools down for delay on a 429 without a valid Retry-After, and never longer than maxDelay.
+// NewBackoffTransport bounds retries after upstream failures, using Retry-After for rate limits.
 //
 // logger is passed explicitly because outbound requests do not always carry one in their context.
 func NewBackoffTransport(base http.RoundTripper, delay, maxDelay time.Duration, logger *slog.Logger) *BackoffTransport {
 	meter := otel.Meter("cachew.upstream")
 	cooldowns, err := meter.Int64Counter("cachew.upstream.cooldowns", metric.WithUnit("{cooldown}"),
-		metric.WithDescription("Upstream 429 responses that started or extended a cooldown"))
+		metric.WithDescription("Upstream failures that started or extended a cooldown"))
 	if err != nil {
 		panic(err)
 	}
@@ -118,38 +119,56 @@ func (t *BackoffTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	resp, err := t.base.RoundTrip(r)
 	if err != nil {
+		var networkError net.Error
+		if errors.As(err, &networkError) && r.Context().Err() == nil {
+			t.startCooldown(r, cooldown, scope, scoped, time.Now().Add(min(t.delay, t.maxDelay, 10*time.Second)), false)
+		}
 		return nil, errors.WithStack(err)
 	}
-	if resp.StatusCode == http.StatusTooManyRequests {
+	if RetryableStatus(resp.StatusCode) {
 		now = time.Now()
 		var valid bool
-		until, valid = RetryAfterDeadline(resp.Header.Get("Retry-After"), now, t.delay)
+		delay := t.delay
+		if resp.StatusCode >= http.StatusInternalServerError {
+			delay = min(delay, 10*time.Second)
+		}
+		until, valid = RetryAfterDeadline(resp.Header.Get("Retry-After"), now, delay)
 		capped := until.After(now.Add(t.maxDelay))
 		if capped {
 			until = now.Add(t.maxDelay)
 		}
-		t.mu.Lock()
-		previous := t.until[cooldown]
-		if until.After(previous) {
-			t.until[cooldown] = until
-		}
-		t.mu.Unlock()
-		if until.After(previous) {
-			event := "extended"
-			if !previous.After(now) {
-				event = "started"
-			}
-			t.cooldowns.Add(r.Context(), 1, metric.WithAttributes(attribute.Bool("scoped", scoped), attribute.String("event", event)))
-			t.logger.WarnContext(r.Context(), "Upstream rate limited, cooling down", "host", r.URL.Hostname(), "scope", scope,
-				"event", event, "until", until, "capped", capped)
-		}
-		// The cooldown ends the 429; a downstream cache must not keep it longer.
+		t.startCooldown(r, cooldown, scope, scoped, until, capped)
+		// A downstream cache must not retain the failure after the cooldown ends.
 		resp.Header.Set("Cache-Control", "no-store")
 		if !valid || capped {
 			resp.Header.Set("Retry-After", strconv.FormatInt(int64(math.Ceil(until.Sub(now).Seconds())), 10))
 		}
 	}
 	return resp, nil
+}
+
+// RetryableStatus identifies failures that permit bounded stale responses and upstream cooldowns.
+func RetryableStatus(status int) bool {
+	return status == http.StatusTeapot || status == http.StatusTooManyRequests || status >= 500 && status <= 599
+}
+
+func (t *BackoffTransport) startCooldown(r *http.Request, key, scope string, scoped bool, until time.Time, capped bool) {
+	t.mu.Lock()
+	previous := t.until[key]
+	if until.After(previous) {
+		t.until[key] = until
+	}
+	t.mu.Unlock()
+	if !until.After(previous) {
+		return
+	}
+	event := "extended"
+	if !previous.After(time.Now()) {
+		event = "started"
+	}
+	t.cooldowns.Add(r.Context(), 1, metric.WithAttributes(attribute.Bool("scoped", scoped), attribute.String("event", event)))
+	t.logger.WarnContext(r.Context(), "Upstream unavailable, cooling down", "host", r.URL.Hostname(), "scope", scope,
+		"event", event, "until", until, "capped", capped)
 }
 
 // RetryAfterDeadline parses Retry-After, using fallback and returning false when the value is invalid.

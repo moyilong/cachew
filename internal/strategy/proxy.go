@@ -20,17 +20,29 @@ import (
 // Used by e.g. sdkmanager with --proxy_host/--proxy_port. The URI is upgraded to HTTPS, and the response fetched
 // and cached. Only GET requests are intercepted; other methods are passed through.
 func RegisterHTTPProxy(r *Registry, spools spool.Provider) {
-	Register(r, "proxy", "Caching HTTP proxy for absolute-form proxy requests.", func(ctx context.Context, _ ProxyConfig, c cache.Cache, mux Mux) (*HTTPProxy, error) {
+	Register(r, "proxy", "Caching HTTP proxy for absolute-form proxy requests.", func(ctx context.Context, config ProxyConfig, c cache.Cache, mux Mux) (*HTTPProxy, error) {
+		if config.CachePolicy == nil {
+			config.CachePolicy = r.DefaultCachePolicy
+		}
+		if err := config.CachePolicy.Validate(); err != nil {
+			return nil, errors.Wrap(err, "invalid cache policy")
+		}
 		registry, err := spools()
 		if err != nil {
 			return nil, errors.Wrap(err, "create spool registry")
 		}
-		return NewHTTPProxy(ctx, c, mux, registry)
+		p, err := NewHTTPProxy(ctx, c, mux, registry)
+		if err == nil {
+			p.handler.CachePolicy(config.CachePolicy)
+		}
+		return p, err
 	})
 }
 
-// ProxyConfig holds configuration for the HTTP proxy strategy, which currently has no options.
-type ProxyConfig struct{}
+// ProxyConfig configures freshness and error fallback for the HTTP proxy.
+type ProxyConfig struct {
+	CachePolicy *handler.CachePolicy `hcl:"cache-policy,block"`
+}
 
 // HTTPProxy is a caching HTTP proxy strategy for absolute-form requests (GET http://host/path HTTP/1.1).
 //
@@ -38,7 +50,7 @@ type ProxyConfig struct{}
 // more-specific routes such as /api/v1/ or /admin/ capturing proxied upstream paths that match them.
 type HTTPProxy struct {
 	logger  *slog.Logger
-	handler http.Handler
+	handler *handler.Handler
 }
 
 var (
@@ -108,6 +120,6 @@ func (p *HTTPProxy) parseProxyURI(r *http.Request) *url.URL {
 		return nil
 	}
 	// Upgrade to HTTPS for the upstream fetch.
-	target.Scheme = "https"
+	target.Scheme = schemeHTTPS
 	return target
 }

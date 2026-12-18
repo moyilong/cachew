@@ -2,7 +2,6 @@ package strategy_test
 
 import (
 	"context"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -17,8 +16,7 @@ import (
 	"github.com/block/cachew/internal/strategy"
 )
 
-// httpTransportMutexAndroidSDK ensures android-sdk tests don't run in parallel
-// since they modify the global http.DefaultTransport
+// httpTransportMutexAndroidSDK serializes tests because they replace http.DefaultTransport.
 var httpTransportMutexAndroidSDK sync.Mutex //nolint:gochecknoglobals
 
 type mockAndroidSDKTransport struct {
@@ -43,11 +41,11 @@ type ttlSpyCache struct {
 	ttls []time.Duration
 }
 
-func (c *ttlSpyCache) Create(ctx context.Context, key cache.Key, headers http.Header, ttl time.Duration) (io.WriteCloser, error) {
+func (c *ttlSpyCache) Create(ctx context.Context, key cache.Key, headers http.Header, ttl time.Duration, opts ...cache.Option) (cache.Writer, error) {
 	c.mu.Lock()
 	c.ttls = append(c.ttls, ttl)
 	c.mu.Unlock()
-	return c.Cache.Create(ctx, key, headers, ttl)
+	return c.Cache.Create(ctx, key, headers, ttl, opts...)
 }
 
 func setupAndroidSDKWithSpy(t *testing.T, feedTTL time.Duration, backend *httptest.Server) (*http.ServeMux, *ttlSpyCache, context.Context) {
@@ -67,7 +65,7 @@ func setupAndroidSDKWithSpy(t *testing.T, feedTTL time.Duration, backend *httpte
 
 	spy := &ttlSpyCache{Cache: memCache}
 	mux := http.NewServeMux()
-	_, err = strategy.NewAndroidSDK(ctx, strategy.AndroidSDKConfig{FeedTTL: feedTTL}, spy, mux)
+	_, err = strategy.NewAndroidSDK(ctx, strategy.AndroidSDKConfig{FeedTTL: feedTTL}, spy, mux, newTestSpools(t))
 	assert.NoError(t, err)
 
 	return mux, spy, ctx
