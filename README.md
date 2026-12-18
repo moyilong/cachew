@@ -77,8 +77,22 @@ cachew git restore https://github.com/org/repo ./repo
 
 ```hcl
 strategy git {
+  startup-fetch     = false
   snapshot-interval = "1h"
   repack-interval   = "1h"
+}
+```
+
+`startup-fetch` defaults to `true`. Set it to `false` to discover existing local mirrors without fetching from upstream
+at startup; requests can still refresh them when needed. Configured periodic snapshot and repack jobs remain enabled.
+For request-driven updates without startup fetching or periodic jobs, use:
+
+```hcl
+strategy git {
+  startup-fetch            = false
+  snapshot-interval        = "0s"
+  mirror-snapshot-interval = "0s"
+  repack-interval          = "0s"
 }
 ```
 

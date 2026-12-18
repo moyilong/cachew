@@ -59,6 +59,7 @@ func Register(r *strategy.Registry, scheduler jobscheduler.Provider, cloneManage
 
 // Config configures snapshot, repack, compression, and request size behaviour of the git strategy.
 type Config struct {
+	StartupFetch           *bool         `hcl:"startup-fetch,optional" help:"Fetch existing Git mirrors at startup. False defers fetching until a request or a configured periodic job." default:"true"`
 	SnapshotInterval       time.Duration `hcl:"snapshot-interval,optional" help:"How often to generate tar.zstd workstation snapshots. 0 disables snapshots." default:"0"`
 	SnapshotMaxAge         time.Duration `hcl:"snapshot-max-age,optional" help:"How long an unchanged snapshot (same HEAD commit) may be served before regeneration. Requires shared metadata; keep well below the cache max-ttl. 0 regenerates every interval." default:"24h"`
 	MirrorSnapshotInterval time.Duration `hcl:"mirror-snapshot-interval,optional" help:"How often to generate mirror snapshots for pod bootstrap. 0 uses snapshot-interval. Defaults to 2h." default:"2h"`
@@ -315,28 +316,30 @@ func (s *Strategy) warmExistingRepos(ctx context.Context) error {
 		return errors.Wrap(err, "discover existing clones")
 	}
 	for _, repo := range existing {
-		logger.InfoContext(ctx, "Running startup fetch for existing repo", "upstream", repo.UpstreamURL())
+		if s.config.StartupFetch == nil || *s.config.StartupFetch {
+			logger.InfoContext(ctx, "Running startup fetch for existing repo", "upstream", repo.UpstreamURL())
 
-		preRefs, err := repo.GetLocalRefs(ctx)
-		if err != nil {
-			return errors.Wrapf(err, "get pre-fetch refs for %s", repo.UpstreamURL())
-		}
+			preRefs, err := repo.GetLocalRefs(ctx)
+			if err != nil {
+				return errors.Wrapf(err, "get pre-fetch refs for %s", repo.UpstreamURL())
+			}
 
-		start := time.Now()
-		if err := repo.FetchLenient(ctx, s.cloneManager.Config().CloneTimeout); err != nil {
-			logger.ErrorContext(ctx, "Startup fetch failed for existing repo", "upstream", repo.UpstreamURL(), "error", err,
+			start := time.Now()
+			if err := repo.FetchLenient(ctx, s.cloneManager.Config().CloneTimeout); err != nil {
+				logger.ErrorContext(ctx, "Startup fetch failed for existing repo", "upstream", repo.UpstreamURL(), "error", err,
+					"duration", time.Since(start))
+				continue
+			}
+			logger.InfoContext(ctx, "Startup fetch completed for existing repo", "upstream", repo.UpstreamURL(),
 				"duration", time.Since(start))
-			continue
-		}
-		logger.InfoContext(ctx, "Startup fetch completed for existing repo", "upstream", repo.UpstreamURL(),
-			"duration", time.Since(start))
 
-		postRefs, err := repo.GetLocalRefs(ctx)
-		if err != nil {
-			return errors.Wrapf(err, "get post-fetch refs for %s", repo.UpstreamURL())
+			postRefs, err := repo.GetLocalRefs(ctx)
+			if err != nil {
+				return errors.Wrapf(err, "get post-fetch refs for %s", repo.UpstreamURL())
+			}
+			maps.DeleteFunc(postRefs, func(k, v string) bool { return preRefs[k] == v })
+			logger.InfoContext(ctx, "Post-fetch changed refs for existing repo", "upstream", repo.UpstreamURL(), "refs", postRefs)
 		}
-		maps.DeleteFunc(postRefs, func(k, v string) bool { return preRefs[k] == v })
-		logger.InfoContext(ctx, "Post-fetch changed refs for existing repo", "upstream", repo.UpstreamURL(), "refs", postRefs)
 
 		if s.config.SnapshotInterval > 0 {
 			s.scheduleSnapshotJobs(repo)
